@@ -123,13 +123,26 @@ function hasRoom(cycle: CouncilCycle, config: CouncilConfig, round: CouncilRound
   return round.seats.length < MAX_SEATS && (config.reviewers === 0 || seats.length < config.reviewers)
 }
 
-/** A lens's reviewers that ended without a score in a round: past this many, Claude asks the person. */
+/** A lens's reviewers that ended without a score in a round: at this many, the round cannot complete. */
 export const MAX_FAILURES = 3
 const failuresOf = (round: CouncilRound, key: string): number =>
   round.seats.filter(seat => lensKey(seat.lens) === key && seat.score === null && (seat.state === 'failed' || seat.note === REPLACED)).length
 export const REPLACED = 'Replaced by a fresh reviewer.'
 
 export const LIMIT_TEXT = 'The Council round limit is reached: make no more changes, finish, and say plainly which scores fell short.'
+/** The spawn guard's refusal at the round limit, in the gate's words with the limit named. */
+const limitRefusal = (config: CouncilConfig): string =>
+  `The Council round limit (${config.maxRounds}) is reached: make no more changes, finish, and say plainly which scores fell short.`
+
+/** The lenses of a round whose reviewers ended without a score MAX_FAILURES times: the round cannot complete. */
+const exhaustedLenses = (round: CouncilRound): string[] => [
+  ...new Set(round.seats.filter(s => s.state === 'failed' && s.score === null && failuresOf(round, lensKey(s.lens)) >= MAX_FAILURES).map(s => s.lens.trim())),
+]
+/** What the gate and the guard both say of a round that cannot complete. */
+const stuckText = (round: number, why: string): string =>
+  `Council round ${round} cannot complete: ${why}. Stop retrying, finish, and tell the user which lenses have no score.`
+const outOfRetries = (lenses: string[]): string =>
+  `the ${listed(lenses.map(lens => `"${lens}"`))} ${lenses.length > 1 ? 'reviewers each' : 'reviewer'} ended without a score ${MAX_FAILURES} times`
 
 export type CouncilState = 'off' | 'accepted' | 'waiting' | 'reviewing' | 'dispatch' | 'asking' | 'fixing' | 'passed' | 'limit'
 export type CouncilStatus = { state: CouncilState; round: number; lowest: number | null; target: number; isStale: boolean }
@@ -144,8 +157,8 @@ export function status(config: CouncilConfig, cycle: CouncilCycle): CouncilStatu
   if (cycle.isAsking && verdict(config, cycle)) return { ...base, state: 'asking' }
   if (!latest) return { ...base, state: 'waiting' }
   if (latest.seats.some(isLive)) return { ...base, state: 'reviewing' }
-  // The last round must complete too: the limit stops new rounds opening, not this one finishing.
-  if (!isComplete(cycle, config, latest)) return { ...base, state: 'dispatch' }
+  // At the limit an incomplete last round has stopped too: the gate asks for no more seats there.
+  if (!isComplete(cycle, config, latest)) return { ...base, state: atLimit(cycle, config) ? 'limit' : 'dispatch' }
   if (!base.isStale && low !== null && low >= config.target) return { ...base, state: 'passed' }
   if (atLimit(cycle, config)) return { ...base, state: 'limit' }
   return { ...base, state: 'fixing' }
@@ -160,7 +173,12 @@ export function stateText(config: CouncilConfig, cycle: CouncilCycle): string {
     case 'off': return 'Off'
     case 'waiting': return cycle.changedAt ? 'Changes waiting for a council' : 'Waiting for changes to review'
     case 'reviewing': return `Round ${s.round}${of} · reviewing`
-    case 'dispatch': return `Round ${s.round}${of} · waiting for Claude to seat reviewers`
+    case 'dispatch': {
+      if (s.isStale) return `Round ${s.round}${of} · files changed: waiting for a fresh round`
+      const open = openSeats(config, cycle)
+      if (!open.isStuck) return `Round ${s.round}${of} · waiting for Claude to seat reviewers`
+      return `Round ${s.round}${of} · cannot complete${open.exhausted.length ? `: no score from ${listed(open.exhausted)} after ${MAX_FAILURES} tries` : ''}`
+    }
     case 'asking': {
       // What Claude stopped on, from the refusal it was brought back for.
       const kind = verdict(config, cycle)?.key.split(':')[0]
@@ -172,7 +190,13 @@ export function stateText(config: CouncilConfig, cycle: CouncilCycle): string {
     case 'fixing': return s.isStale && low !== null && s.lowest! >= s.target ? `Changed after passing at ${low}: re-review` : `Round ${s.round}${of} · fixing (lowest ${low})`
     case 'passed': return `Passed at ${low}`
     case 'accepted': return low === null ? 'Accepted' : `Accepted at ${low}`
-    case 'limit': return `Stopped at round limit (${s.round}${of}): ${s.isStale ? 'files changed after the last round' : `lowest ${low} below target ${formatScore(s.target)}`}`
+    case 'limit': {
+      const latest = cycle.rounds.at(-1)
+      const why = s.isStale ? 'files changed after the last round'
+        : latest && !isComplete(cycle, config, latest) ? `round ${s.round} incomplete`
+          : `lowest ${low} below target ${formatScore(s.target)}`
+      return `Stopped at round limit (${s.round}${of}): ${why}`
+    }
   }
 }
 
@@ -204,9 +228,9 @@ export function place(config: CouncilConfig, cycle: CouncilCycle, lens: string):
   if (latest && !isStale(cycle, latest)) {
     // A replacement for a seat that ended without a score keeps that seat's round.
     const failed = latest.seats.find(seat => seat.state === 'failed' && seat.score === null && lensKey(seat.lens) === key)
-    if (failed && failuresOf(latest, key) >= MAX_FAILURES) {
-      return { deny: `The "${lens.trim()}" reviewer ended without a score ${MAX_FAILURES} times in Council round ${latest.number}: stop retrying, end your turn and tell the user, who can accept the scores or turn Council off.` }
-    }
+    // A lens out of retries leaves the round unable to complete: no seat in it would help, as the gate says.
+    const exhausted = exhaustedLenses(latest)
+    if (exhausted.length) return { deny: stuckText(latest.number, outOfRetries(exhausted)) }
     if (failed) return { round: latest.number, isNew: false, replaces: failed.id }
     if (latest.seats.some(seat => counts(seat) && seat.state !== 'failed' && lensKey(seat.lens) === key) && !isComplete(cycle, config, latest)) {
       return { deny: `"${lens.trim()}" already sits in Council round ${latest.number}: each lens sits once per round.` }
@@ -218,6 +242,7 @@ export function place(config: CouncilConfig, cycle: CouncilCycle, lens: string):
     if (isComplete(cycle, config, latest)) {
       const low = lowest(latest)
       if (low !== null && low >= config.target) return { deny: `Council round ${latest.number} already passed at ${formatScore(low)} and nothing changed since. Verify and finish with the table of first and final scores.` }
+      if (atLimit(cycle, config)) return { deny: limitRefusal(config) }
       return { deny: `Council round ${latest.number} scored below the target and nothing changed since it started. Fix the blockers first, then convene a fresh round.` }
     }
     // Full and not complete: never skipped by opening the next round, which would re-roll its scores.
@@ -225,12 +250,43 @@ export function place(config: CouncilConfig, cycle: CouncilCycle, lens: string):
     const failedLenses = latest.seats.filter(seat => seat.state === 'failed' && seat.score === null).map(seat => seat.lens.trim())
     return { deny: `Council round ${latest.number} is full: seat again only a lens whose reviewer ended without a score${failedLenses.length ? ` (${failedLenses.join(', ')})` : ''}.` }
   }
-  if (atLimit(cycle, config)) return { deny: `The Council round limit (${config.maxRounds}) is reached: make no more changes, finish, and say plainly which scores fell short.` }
+  if (atLimit(cycle, config)) return { deny: limitRefusal(config) }
   if (fixed.length && !fixed.some(f => lensKey(f) === key)) return { deny: lensRefusal(fixed) }
   return { round: (latest?.number ?? 0) + 1, isNew: true, replaces: null }
 }
 const lensRefusal = (fixed: string[]): string =>
   `Round 1 fixed the Council lenses: ${fixed.join(', ')}. Each sits again in every later round under its name, and no new lens joins. Use one of these as the description.`
+
+export type OpenSeats = { failed: string[]; missing: string[]; more: boolean; exhausted: string[]; isStuck: boolean }
+
+/** The seats the latest incomplete round still needs, all of which `place` takes in that round: a fresh
+ *  reviewer for each lens that ended without a score (`failed`), the round-1 lenses that have not sat
+ *  (`missing`), and in round 1 more reviewers toward the count (`more`). A round that needs a seat `place`
+ *  refuses can never complete: it is stuck and needs none, and `exhausted` names the lenses out of retries.
+ *  A complete round, or one that files changed after, needs nothing. */
+export function openSeats(config: CouncilConfig, cycle: CouncilCycle): OpenSeats {
+  const latest = cycle.rounds.at(-1)
+  const none: OpenSeats = { failed: [], missing: [], more: false, exhausted: [], isStuck: false }
+  if (!latest || cycle.isAccepted || isStale(cycle, latest) || isComplete(cycle, config, latest)) return none
+  // The guard is asked, so the gate never names a seat it refuses or one it would put in a new round.
+  const takes = (lens: string): boolean => {
+    const placement = place(config, cycle, lens)
+    return !('deny' in placement) && !placement.isNew && placement.round === latest.number
+  }
+  const failed = latest.seats.filter(s => s.state === 'failed' && s.score === null).map(s => s.lens.trim())
+  const missing = missingLenses(cycle, latest).filter(lens => !failed.some(f => lensKey(f) === lensKey(lens)))
+  const scored = latest.seats.filter(s => counts(s) && s.score !== null).length
+  const more = latest.number === 1 && scored + failed.length + missing.length < needed(config)
+  const exhausted = exhaustedLenses(latest)
+  // Taken one by one is not enough: in round 1 every missing lens must also fit the reviewer count together.
+  const fits = latest.number > 1 || config.reviewers === 0 || missing.length === 0 || latest.seats.filter(counts).length + missing.length <= config.reviewers
+  const isStuck = exhausted.length > 0 || !failed.every(takes) || !missing.every(takes) || !fits || (more && !hasRoom(cycle, config, latest))
+
+  return isStuck ? { ...none, exhausted, isStuck } : { failed, missing, more, exhausted: [], isStuck }
+}
+
+/** `a`, `a and b`, `a, b and c`. */
+export const listed = (items: string[]): string => (items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : items[0] ?? '')
 
 /** Seats a reviewer as `place` decided. Opening a round over an incomplete one abandons its unscored seats. */
 export function seat(cycle: CouncilCycle, placement: Exclude<Placement, { deny: string }>, add: CouncilSeat): CouncilCycle {
@@ -267,7 +323,9 @@ export function settle(cycle: CouncilCycle, match: (seat: CouncilSeat) => boolea
 const ESCAPE = 'If a remaining blocker should not be fixed, end your turn and tell the user, who can lower the target or turn Council off (/council); if they say to accept the current scores, tell them to run /council accept or press Accept and finish in the Council pane (/council).'
 
 /** A refusal of the finish gate. `key` names it, so the same one brings Claude back only once. A
- *  final one (the round limit) is said once and then lets Claude finish, never asking the person. */
+ *  final one is said once and then lets Claude finish, never asking the person, and nothing of it carries
+ *  over to the next request: the round limit's one word per round, and the word on a round that cannot
+ *  complete. */
 export type Refusal = { key: string; text: string; isFinal?: true }
 
 /** The finish gate: why Claude may not end its turn yet, or null. */
@@ -283,36 +341,43 @@ export function verdict(config: CouncilConfig, cycle: CouncilCycle): Refusal | n
     }
   }
   if (latest.seats.some(isLive)) return null
-  const limit = atLimit(cycle, config)
-  const final: Refusal = { key: `limit:${latest.number}`, text: LIMIT_TEXT, isFinal: true }
-  if (!isComplete(cycle, config, latest)) {
-    // Even at the limit: the last round must finish what it started.
-    const failed = latest.seats.filter(s => s.state === 'failed' && s.score === null).map(s => s.lens)
-    const missing = missingLenses(cycle, latest).filter(lens => !failed.some(f => lensKey(f) === lensKey(lens)))
-    const scored = latest.seats.filter(s => counts(s) && s.score !== null).length
-    const parts = [
-      failed.length && `dispatch a fresh reviewer for each lens whose reviewer ended without a score (${failed.join(', ')})`,
-      missing.length && `seat the round-1 lenses that have not sat yet (${missing.join(', ')})`,
-      latest.number === 1 && scored + failed.length + missing.length < needed(config) && `seat ${count} reviewers in all`,
-    ].filter(Boolean)
-    return {
-      // Not the seat count: a reviewer that fails again is the same refusal, so Claude then asks.
-      key: `incomplete:${latest.number}:${scored}`,
-      text: `Council round ${latest.number} is incomplete: ${parts.join('; ') || 'seat its remaining reviewers'}. Use the Agent tool with subagent_type "${REVIEWER_TYPE}" and the lens as the description.`,
-    }
+  if (atLimit(cycle, config)) {
+    // At the limit the gate says one thing, once per round: finish. It asks for no seat and no round,
+    // whether the last round is out of date, incomplete or below the target.
+    const complete = isComplete(cycle, config, latest)
+    if (!isStale(cycle, latest) && complete && (lowest(latest) ?? 0) >= config.target) return null
+    // An incomplete round has no score to fall short for its missing lenses: they are named, so none reads as a pass.
+    const unscored = complete ? [] : missingLenses(cycle, latest)
+    const gap = complete ? '' : ` Round ${latest.number} is incomplete: ${unscored.length ? `no score from ${listed(unscored)}` : `fewer than ${needed(config)} reviewers scored`}.`
+    return { key: `limit:${latest.number}`, text: `${LIMIT_TEXT}${gap}`, isFinal: true }
   }
-  const low = lowest(latest)!
-  const scores = latest.seats.filter(s => counts(s) && s.score !== null).map(s => `${s.lens.trim()} ${formatScore(s.score!)}`).join(', ')
+  const scored = latest.seats.filter(s => counts(s) && s.score !== null)
+  const scores = scored.map(s => `${s.lens.trim()} ${formatScore(s.score!)}`).join(', ')
   const lenses = fixedLenses(cycle).join(', ')
+  // Before completeness, as `place` decides: a round files changed after seats no one more, and the
+  // guard opens a fresh round instead.
   if (isStale(cycle, latest)) {
-    if (limit) return final
     return {
       key: `stale:${latest.number}:${cycle.changedAt}`,
-      text: `Files changed after Council round ${latest.number} started, so its scores (${scores}) are out of date. Verify, then convene a fresh round with FRESH reviewers for the same lenses (${lenses}).`,
+      text: `Files changed after Council round ${latest.number} started, so ${scores ? `its scores (${scores}) are` : 'it is'} out of date. Verify, then convene a fresh round with FRESH reviewers for the same lenses (${lenses}).`,
     }
   }
+  if (!isComplete(cycle, config, latest)) {
+    // Only seats the spawn guard takes, and only when they can complete the round: never one it refuses.
+    const open = openSeats(config, cycle)
+    const parts = [
+      open.failed.length && `dispatch a fresh reviewer for each lens whose reviewer ended without a score (${open.failed.join(', ')})`,
+      open.missing.length && `seat the round-1 lenses that have not sat yet (${open.missing.join(', ')})`,
+      open.more && `seat ${count} reviewers in all`,
+    ].filter(Boolean)
+    // Not the seat count: a reviewer that fails again is the same refusal, so Claude then asks.
+    if (parts.length) return { key: `incomplete:${latest.number}:${scored.length}`, text: `Council round ${latest.number} is incomplete: ${parts.join('; ')}. Use the Agent tool with subagent_type "${REVIEWER_TYPE}" and the lens as the description.` }
+    // A round no seat can complete: said once per round, and Claude finishes. Nothing it could do would help.
+    const why = open.exhausted.length ? outOfRetries(open.exhausted) : 'its remaining reviewers cannot be seated'
+    return { key: `incomplete:${latest.number}:stuck`, isFinal: true, text: stuckText(latest.number, why) }
+  }
+  const low = lowest(latest)!
   if (low < config.target) {
-    if (limit) return final
     return {
       key: `below:${latest.number}`,
       text: `Council round ${latest.number} of ${config.maxRounds}: the lowest score, ${formatScore(low)}/10, is below the target ${target}/10 (${scores}). The bar is every reviewer at the target, not the average. Read the reports, fix the real blockers, verify, then convene FRESH reviewers (new Agent calls, never SendMessage) for the same lenses (${lenses}). ${ESCAPE}`,

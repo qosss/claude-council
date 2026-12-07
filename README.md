@@ -29,7 +29,7 @@ Install Council from one place only. Two copies, such as one from this repositor
 - **Defaults:** target 9.0, at most 10 rounds, and Claude chooses how many reviewers to use (at least 2).
 - **Cost:**
   - Each round seats 2 to 8 lenses, one reviewer subagent each.
-  - When a reviewer ends without a score, its lens gets a fresh reviewer. If that one fails too, Claude asks you. A lens never gets more than 3 reviewers in a round.
+  - When a reviewer ends without a score, its lens gets a fresh reviewer, except in the last round the limit allows. If that one fails too, Claude asks you. A lens never gets more than 3 reviewers in a round. After that the round cannot complete: Claude tells you which lenses have no score, and finishes.
   - Council encourages Claude to give reviewers different models, which can cost more than your default model.
   - A request that needs several rounds can use many times the tokens of the same request without Council. Lower the round limit or the reviewer count to cap this.
   - Accepting the scores, turning Council off, or a new round opening stops the reviewers still running. A reviewer whose stop is refused, for example by a permission rule, runs on, but its score no longer counts.
@@ -58,7 +58,7 @@ The pane shows:
   - **Keep fixing**, **Convene reviewers**, **Seat the missing reviewers** or **Review again**, when Claude has stopped to ask you
   - **Accept and finish**, or **Skip review and finish** before any reviewer has scored
   - **Lower target to …**, after a complete round scored below the target, offering a preset target no higher than the lowest score
-  - **Raise limit to … rounds**, once the round limit stops Council, offering the next of 3, 5, 10 and 25 rounds, or 10 more past 25
+  - **Raise limit to … rounds**, once the round limit stops Council (unless its last round cannot complete), offering the next of 3, 5, 10 and 25 rounds, or 10 more past 25
 
 Lower target and Raise limit apply to the current session only.
 
@@ -81,6 +81,7 @@ Changing the target, rounds or reviewers with a command, or in the pane's settin
 2. The bar is the lowest score, not the average. When a reviewer scores below the target, Claude fixes the real problems and convenes fresh reviewers with the same lenses.
 3. A finish gate checks this when Claude stops. If work is left, the gate brings Claude back with what remains.
 4. If a problem should not be fixed, Claude stops and asks you. You can lower the target, accept the scores or turn Council off.
+5. At the round limit, the gate brings Claude back once at most, and never asks it to seat more reviewers. That one message tells Claude to make no more changes, finish, and say which scores fell short. If the last round is incomplete, it also names the lenses with no score. Claude never stops to ask you there. To let an incomplete last round finish, press **Raise limit**.
 
 A new request starts a new set of rounds (the `/council` help calls it a cycle) once the last set has nothing left to do. A message sent while a set still has work left, such as "keep going" after Claude stops to ask you, continues that set. Accepting the scores ends the current set, and the next request is reviewed again. `/clear` and resuming a conversation also start a new set.
 

@@ -8,7 +8,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { CouncilConfig, CouncilCycle, CouncilRound, CouncilSeat } from '../types'
 import {
   LIMIT_TEXT, OFF, REPLACED, REVIEWERS, REVIEWER_PROMPT, REVIEWER_TYPE, ROUNDS, TARGETS, WRITE_TOOLS, LENS_CHARS,
-  counts, emptyCycle, firstAndFinal, formatScore, isComplete, isLive, isOutstanding, isStale, leadRules, plural, lowest, parseScore, place,
+  atLimit, counts, emptyCycle, firstAndFinal, formatScore, isComplete, isLive, isOutstanding, isStale, leadRules, plural, lowest, parseScore, place,
   readDefaults, seat as seatIn, settle, stateText, status, validReviewers, validRounds, validTarget, verdict,
 } from './logic'
 import { graphemes, lensRows, scorecardAlt, scorecardSvg, stateWord, type LensRow } from './chart'
@@ -176,13 +176,17 @@ let storeQueue: Promise<void> = Promise.resolve()
 const isBusy = async ($: $): Promise<boolean> => read($, workingAtom)
 
 /** The finish gate: the refusal Claude must act on before it ends its turn, or null. The same refusal
- *  brings Claude back once; stopping on it again means Claude is asking the person, except for the round
- *  limit's final word, said once, after which Claude finishes. */
+ *  brings Claude back once; stopping on it again means Claude is asking the person, except for a final
+ *  word (the round limit's, or a round that cannot complete), said once, after which Claude finishes. */
 async function gate($: $): Promise<string | null> {
   const config = await getConfig($), cycle = await read($, cycleAtom)
   const refusal = verdict(config, cycle)
   if (!refusal || (refusal.isFinal && cycle.lastBlock === refusal.key)) {
-    if (cycle.isAsking || (cycle.lastBlock && !refusal)) await update($, cycleAtom, c => ({ ...c, isAsking: false, lastBlock: refusal ? c.lastBlock : null }))
+    // A refusal that lapsed is forgotten. One only paused while reviewers run is kept: the same refusal once
+    // they report is the same bring-back, not a new one. At the round limit nothing is forgotten, so the
+    // limit's word is said once per round however the round goes on.
+    const keep = refusal !== null || cycle.rounds.some(r => r.seats.some(isLive)) || atLimit(cycle, config)
+    if (cycle.isAsking || (cycle.lastBlock && !keep)) await update($, cycleAtom, c => ({ ...c, isAsking: false, lastBlock: keep ? c.lastBlock : null }))
     await refresh($)
 
     return null
@@ -366,7 +370,11 @@ function askingNotice(config: CouncilConfig, cycle: CouncilCycle): string {
   }
 }
 
-/** The button that sends Claude back, named for what it will do. */
+/** Whether the refusal that stands is a round that cannot complete: no seat the guard takes would help. */
+const isStuck = (config: CouncilConfig, cycle: CouncilCycle): boolean => verdict(config, cycle)?.key.endsWith(':stuck') ?? false
+
+/** The button that sends Claude back, named for what it will do. (A round that cannot complete is final:
+ *  Claude never stops to ask about it, so there is no button for it.) */
 const goOnLabel = (config: CouncilConfig, cycle: CouncilCycle): string => {
   const kind = refusalKind(config, cycle)
 
@@ -460,7 +468,8 @@ export const register: Register = on => {
     // nothing outstanding, so "keep going" after a stop continues its rounds.
     if (!NOT_REQUESTS.has(e.origin.kind)) {
       const now = await $.clock.now()
-      await update($, cycleAtom, c => (isOutstanding(config, c) ? { ...c, lastBlock: null, isAsking: false } : emptyCycle(now)))
+      // At the round limit the gate's one word stays said, even through a message while reviewers run.
+      await update($, cycleAtom, c => (isOutstanding(config, c) ? { ...c, lastBlock: atLimit(c, config) ? c.lastBlock : null, isAsking: false } : emptyCycle(now)))
       await refresh($)
     }
     // The rules ride along with the prompt whenever they differ from what the lead was last given.
@@ -494,8 +503,13 @@ export const register: Register = on => {
       if (e.reason === 'answer') {
         $.clock.after(250, async () => {
           if (stopRan || (await isBusy($))) return
+          const before = (await read($, cycleAtom)).lastBlock
           const refusal = await gate($)
-          if (refusal && !(await isBusy($))) await $.prompt.submit({ text: `Council: ${refusal}` }).catch(() => undefined)
+          if (!refusal) return
+          const key = (await read($, cycleAtom)).lastBlock
+          const sent = (await isBusy($)) ? { drop: 'busy' as const } : await $.prompt.submit({ text: `Council: ${refusal}` }).catch(() => ({ drop: 'failed' as const }))
+          // Not delivered: not said either, so the gate says it at the next turn's end.
+          if ('drop' in sent && sent.drop) await update($, cycleAtom, c => (c.lastBlock === key ? { ...c, lastBlock: before } : c))
         })
       }
     } else {
@@ -707,7 +721,9 @@ export const register: Register = on => {
     const lowerTo = scoresBlock && s.lowest !== null && s.lowest < config.target ? [...TARGETS].reverse().find(t => t < config.target && t <= s.lowest!) : undefined
     // Raise limit: past the rounds already used as well as the current limit, while one is left.
     const used = Math.max(config.maxRounds, cycle.rounds.length)
-    const raiseTo = s.state === 'limit' && used < 100 ? ROUNDS.find(n => n > used) ?? Math.min(100, used + 10) : undefined
+    const raiseCandidate = s.state === 'limit' && used < 100 ? ROUNDS.find(n => n > used) ?? Math.min(100, used + 10) : undefined
+    // Not where a raised limit would only find the round stuck: it cannot help that round complete.
+    const raiseTo = raiseCandidate !== undefined && !isStuck({ ...config, maxRounds: raiseCandidate }, cycle) ? raiseCandidate : undefined
     const canAccept = canAcceptIn(config, cycle)
     const isAsking = s.state === 'asking' && !isWorking
     const table = firstAndFinal(cycle)
