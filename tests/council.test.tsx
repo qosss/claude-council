@@ -23,10 +23,12 @@ function engine(on: On) {
   const submitted: string[] = []
   const contexts: (readonly string[] | undefined)[] = []
   let agents = 0
-  mock.store(on)
+  // The defaults these tests were written for (target 9, 10 rounds); new installs start at 8 and 5.
+  mock.store(on, { defaults: { target: 9, maxRounds: 10, reviewers: 0, isOnForNewSessions: false } })
   const clock = mock.clock(on, { now: 1_000 })
   on('command.register', () => ({ value: { command: 'council' } }))
   on('agent.register', () => ({ value: { agent: 'council:reviewer' } }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__council__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
@@ -92,10 +94,10 @@ test('the gate holds Claude to the lowest score, then lets it finish', async ($,
 
   // Below target: Claude is brought back with the scores.
   const below = await $.classic.Stop({ stop_hook_active: false })
-  expect(below.block).toMatch(/lowest score, 7\.0\/10, is below the target 9\.0/)
+  expect(below.block).toMatch(/round 1 of 10 did not pass \(correctness 7\.0, below target 9\.0\)/)
 
   // Round 2 may not add a lens, and may not re-roll before a fix.
-  expect((await $.agent.spawn(spawn('performance', 't3'))).deny).toMatch(/scored below the target and nothing changed/)
+  expect((await $.agent.spawn(spawn('performance', 't3'))).deny).toMatch(/did not pass and nothing changed/)
   await clock.advance(10)
   await $.tool.call({ tool: 'Edit', file_path: '/src/x.ts', old_string: 'x', new_string: 'y' })
   await clock.advance(10)
@@ -129,7 +131,7 @@ test('stopping twice on the same refusal asks the person, and Accept lets Claude
   const again = await $.agent.spawn(spawn('security', 't3'))
   await $.turn.complete({ agentId: again.agentId!, answer: report(9.5), durationMs: 1, isAborted: false, turnId: 'r3', reason: 'answer' })
 
-  expect((await $.classic.Stop({ stop_hook_active: false })).block).toMatch(/below the target/)
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toMatch(/did not pass/)
   // Claude stops again on the same refusal: it is asking.
   expect((await $.classic.Stop({ stop_hook_active: true })).block).toBeUndefined()
   expect((await $.command.run(council('status'))).text).toMatch(/Needs you/)
@@ -181,7 +183,7 @@ test('the band and pane show the round and take settings, on every surface', asy
     await band.unmount()
 
     const pane = await $.ui.mount({ ...PANE, surface })
-    expect((await pane.find({ type: 'Text', text: /lowest 8\.0/ }))?.text).toBe('Round 1 · lowest 8.0: security 8.0 · ux …')
+    expect((await pane.find({ type: 'Text', text: /^Round 1 · / }))?.text).toBe('Round 1 · security 8.0 below target 9.0: security 8.0 · ux …')
     await pane.unmount()
   }
 
@@ -197,7 +199,7 @@ test('where the system prompt is passed by, the rules ride along with the prompt
   await $.command.run(council('on'))
   await $.prompt.submit({ text: 'Fix the parser.', wait: false, origin: { kind: 'composer' } })
   await $.prompt.submit({ text: 'Also the tests.', wait: false, origin: { kind: 'composer' } })
-  expect(contexts[0]?.join('\n')).toMatch(/# Council\nCouncil is on, target 9\.0\/10/)
+  expect(contexts[0]?.join('\n')).toMatch(/# Council\nCouncil is on, at most 10 rounds\./)
   expect(contexts[1]).toBeUndefined()
 })
 
@@ -211,5 +213,5 @@ test('where the Stop gate is passed by, the refusal arrives at the turn\'s end',
   await $.tool.call({ tool: 'Write', file_path: '/src/x.ts', content: 'x' })
   await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 'main-1', reason: 'answer' })
   await clock.advance(300)
-  expect(submitted.at(-1)).toMatch(/^Council: Council is on \(target 9\.0\/10\) and files changed/)
+  expect(submitted.at(-1)).toMatch(/^Council: Council is on and files in the work changed/)
 })

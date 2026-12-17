@@ -7,7 +7,7 @@ import { emptyCycle } from '../hooks/logic'
 import type { CouncilSeat } from '../types'
 
 const seat = (lens: string, score: number | null, state: CouncilSeat['state'] = score === null ? 'running' : 'scored'): CouncilSeat =>
-  ({ id: `${lens}-${score}`, agentId: null, lens, score, state, note: null, createdAt: 1 })
+  ({ id: `${lens}-${score}`, agentId: null, lens, score, findings: null, tokens: null, costUsd: null, state, note: null, createdAt: 1 })
 
 describe('scorecard chart', () => {
   test('one row per lens, history as dots with a key, the target as a rule', async () => {
@@ -20,8 +20,8 @@ describe('scorecard chart', () => {
     }
     const rows = lensRows(cycle)
     expect(rows).toEqual([
-      { lens: 'security', history: [7], latest: { state: 'scored', score: 9.5 } },
-      { lens: 'ux', history: [9], latest: { state: 'running', score: null } },
+      { lens: 'security', history: [7], latest: { state: 'scored', score: 9.5, open: null } },
+      { lens: 'ux', history: [9], latest: { state: 'running', score: null, open: null } },
     ])
     const svg = scorecardSvg(rows, 9)
     expect(svg).toContain('target 9.0')
@@ -31,7 +31,7 @@ describe('scorecard chart', () => {
     expect(svg).toContain('color-scheme:light dark')
     // Two earlier-round rings and the key's.
     expect(svg.match(/<circle/g)?.length).toBe(3)
-    expect(scorecardAlt(rows, 9)).toBe('Council scores: 1 of 2 at target 9.0, lowest so far 9.5, 1 not yet scored. security: 9.5, at target (earlier 7.0); ux: reviewing (earlier 9.0).')
+    expect(scorecardAlt(rows, 9)).toBe('Council scores: 1 of 2 passing, lowest so far 9.5, 1 not yet scored. security: 9.5, at target (earlier 7.0); ux: reviewing (earlier 9.0).')
   })
 
   test('a lens name is text, never markup, and never breaks the document', async () => {
@@ -59,7 +59,8 @@ describe('scorecard chart', () => {
 function engine(on: On) {
   let agents = 0
   const submitted: string[] = []
-  const store = new Map<string, unknown>()
+  // The defaults these tests were written for (target 9, 10 rounds); new installs start at 8 and 5.
+  const store = new Map<string, unknown>([['defaults', { target: 9, maxRounds: 10, reviewers: 0, isOnForNewSessions: false }]])
   // The plugin's store, in memory, readable by the test.
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => {
@@ -69,6 +70,7 @@ function engine(on: On) {
   const clock = mock.clock(on, { now: 1_000 })
   on('command.register', () => ({ value: { command: 'council' } }))
   on('agent.register', () => ({ value: { agent: 'council:reviewer' } }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__council__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
@@ -140,7 +142,7 @@ test('the pane draws a chart where the surface has Svg, and bars on the terminal
 
   for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
     const pane = await $.ui.mount({ ...PANE, surface })
-    expect((await pane.find({ type: 'Svg' }))?.props.alt).toBe('Council scores: 0 of 2 at target 9.0, lowest so far 8.0, 1 not yet scored. security: 8.0, below target; ux: reviewing.')
+    expect((await pane.find({ type: 'Svg' }))?.props.alt).toBe('Council scores: 0 of 2 passing, lowest so far 8.0, 1 not yet scored. security: 8.0, below 9.0; ux: reviewing.')
     await pane.unmount()
   }
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -153,7 +155,7 @@ test('the pane draws a chart where the surface has Svg, and bars on the terminal
 
   const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
   expect((await widget.find({ type: 'Text' }))?.text).toBe('Council · Round 1 of 10 · reviewing')
-  expect((await widget.find({ type: 'Text', text: /Lowest/ }))?.text).toBe('Lowest 8.0 · target 9.0')
+  expect((await widget.find({ type: 'Text', text: /below target/ }))?.text).toBe('security 8.0 below target 9.0')
   await widget.unmount()
 })
 
@@ -163,7 +165,7 @@ test('while Claude asks, Lower target passes the round for this session only', a
   await ask($)
 
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await pane.find({ type: 'Text', text: /asking how to continue/ }))?.text).toMatch(/8\.5, is below your target of 9\.0/)
+  expect((await pane.find({ type: 'Text', text: /asking how to continue/ }))?.text).toMatch(/round 1 did not pass \(security 8\.5 below target 9\.0\)/)
   expect(await pane.find({ type: 'Button', key: 'keep-fixing' })).toBeTruthy()
   expect(await pane.find({ type: 'Button', key: 'accept' })).toBeTruthy()
   expect((await pane.find({ type: 'Button', key: 'lower' }))?.text).toBe('Lower target to 8.5')
@@ -186,7 +188,7 @@ test('the band always holds a button that opens the pane, Council on or off', as
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   for (const surface of ['terminal', 'desktop'] as const) {
     const band = await $.ui.mount({ ...BAND, surface })
-    expect((await band.find({ type: 'Text', text: /^(Off|On · target)/ }))?.text).toBe('Off')
+    expect((await band.find({ type: 'Text', text: /^(Off|On · )/ }))?.text).toBe('Off')
     await band.press({ key: 'open' })
     await band.unmount()
   }
@@ -194,7 +196,7 @@ test('the band always holds a button that opens the pane, Council on or off', as
 
   await $.command.run(council('on'))
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect((await band.find({ type: 'Text', text: /^(Off|On · target)/ }))?.text).toBe('On · target 9.0')
+  expect((await band.find({ type: 'Text', text: /^(Off|On · )/ }))?.text).toBe('On · 10 rounds at most')
   await band.press({ key: 'open' })
   expect(opened).toEqual(['council', 'council', 'council'])
   await band.unmount()
@@ -211,10 +213,10 @@ test('Keep fixing pressed on the band and the pane wakes Claude once', async ($,
   await Promise.all([band.press({ key: 'keep-fixing' }), pane.press({ key: 'keep-fixing' })])
   await clock.advance(300)
   expect(submitted.filter(text => text.startsWith('Keep going.'))).toHaveLength(1)
-  expect(submitted.at(-1)).toMatch(/lowest score, 6\.0\/10, is below the target/)
+  expect(submitted.at(-1)).toMatch(/round 1 of 10 did not pass \(security 6\.0, below target 9\.0\)/)
   // The wake was the one bring-back: stopping on the same refusal again asks the person.
   await $.classic.Stop({ stop_hook_active: false })
-  expect((await $.command.run(council('status'))).text).toMatch(/Needs you: lowest 6\.0/)
+  expect((await $.command.run(council('status'))).text).toMatch(/Needs you: round 1 did not pass \(security 6\.0 below target 9\.0\)/)
   await band.unmount()
   await pane.unmount()
 })

@@ -1,12 +1,14 @@
 {
   "name": "claude-council",
-  "owner": { "name": "qosss" },
+  "owner": {
+    "name": "qosss"
+  },
   "description": "Council for Claude Code. This is a fork of PandaCode (https://github.com/aicodeking/pandacode).",
   "plugins": [
     {
       "name": "council",
       "source": "./",
-      "description": "This is a fork of PandaCode (https://github.com/aicodeking/pandacode). Independent reviewers score Claude's work out of 10, and Claude keeps fixing until every reviewer reaches your target or a round limit stops it."
+      "description": "This is a fork of PandaCode (https://github.com/aicodeking/pandacode). Independent reviewers list findings by severity and score Claude's work; Claude fixes blockers and majors until a round passes, the review stops improving, or a round limit stops it."
     }
   ]
 }

@@ -1,13 +1,15 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { LIMIT_TEXT } from '../hooks/logic'
 
 /** The engine beneath the mod, with the prompts it was handed and its store readable by the test. A prompt
  *  `refuses` matches is dropped, as a hook beneath or a host limit may drop it, and is not recorded. */
 function engine(on: On, whileSpawning?: () => Promise<unknown>, refuses?: (text: string) => boolean) {
   let agents = 0
   const submitted: { text: string; context: readonly string[] | undefined }[] = []
-  const store = new Map<string, unknown>()
+  // The defaults these tests were written for (target 9, 10 rounds); new installs start at 8 and 5.
+  const store = new Map<string, unknown>([['defaults', { target: 9, maxRounds: 10, reviewers: 0, isOnForNewSessions: false }]])
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => {
     store.set(e.key, JSON.parse(JSON.stringify(e.value)))
@@ -16,6 +18,7 @@ function engine(on: On, whileSpawning?: () => Promise<unknown>, refuses?: (text:
   const clock = mock.clock(on, { now: 1_000 })
   on('command.register', () => ({ value: { command: 'council' } }))
   on('agent.register', () => ({ value: { agent: 'council:reviewer' } }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__council__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
@@ -182,9 +185,9 @@ test('the rules ride along when they change, and a plugin\'s prompt is not the p
   await $.command.run(council('off'))
   await $.prompt.submit(typed('Thanks.'))
   const contexts = submitted.map(s => s.context?.join('\n') ?? '')
-  expect(contexts[0]).toMatch(/target 9\.0\/10/)
+  expect(contexts[0]).toMatch(/at most 10 rounds/)
   expect(contexts[1]).toBe('')
-  expect(contexts[2]).toMatch(/target 9\.5\/10/)
+  expect(contexts[2]).toMatch(/9\.5\/10 or more/)
   expect(contexts[3]).toMatch(/Council is off now/)
 
   // Brought back once on a refusal; a plugin's prompt in between does not reset that.
@@ -212,7 +215,8 @@ test('a reviewer count changed mid-cycle never asks a later round for seats no l
   expect(await status($)).toMatch(/Passed at 9\.5/)
 })
 
-/** Rounds 1 to `count` with three lenses, each below the target, a change before every round after the first. */
+/** Rounds 1 to `count` with three lenses, security below the target but rising 0.5 a round (so no plateau
+ *  stops them), a change before every round after the first. */
 const LENSES = ['security', 'ux', 'correctness'] as const
 let seats = 0
 async function rounds($: Engine, clock: Clock, count: number) {
@@ -225,7 +229,7 @@ async function rounds($: Engine, clock: Clock, count: number) {
       expect(spawned.deny).toBeUndefined()
       seated.push({ lens, agentId: spawned.agentId! })
     }
-    for (const { lens, agentId } of seated) await $.turn.complete(done(agentId, `Council score: ${lens === 'security' ? 6 : 9.5}/10`, `r-${agentId}`))
+    for (const { lens, agentId } of seated) await $.turn.complete(done(agentId, `Council score: ${lens === 'security' ? 4 + n * 0.5 : 9.5}/10`, `r-${agentId}`))
   }
 }
 async function edit($: Engine, clock: Clock) {
@@ -260,7 +264,7 @@ async function promptedTurn($: Engine, clock: Clock, id: string) {
   await clock.advance(300)
 }
 const councilPrompts = (texts: () => string[]) => texts().filter(t => t.startsWith('Council'))
-const LIMIT = 'The Council round limit is reached: make no more changes, finish, and say plainly which scores fell short.'
+const LIMIT = LIMIT_TEXT
 /** The limit's word on a last round where security never sat: it names the lens, so the round never reads as passed. */
 const withoutSecurity = (round: number) => `${LIMIT} Round ${round} is incomplete: no score from security.`
 
@@ -343,14 +347,22 @@ test('at the round limit, an incomplete last round gets only the limit word; Rai
   expect((await $.agent.spawn(spawn('security', 'last'))).deny).toBeUndefined()
 })
 
-test('at the round limit, the next request starts a new cycle and nothing from the last round comes back', async ($, on) => {
+test('at the round limit, the next request stays in the stopped review, quietly, until the person starts a new one', async ($, on) => {
   const { clock, texts } = engine(on)
   await lastRoundWithoutSecurity($, clock, 3)
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBe(withoutSecurity(3))
   await turn($, clock, 'keep going', 'main-1')
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
-  expect(await status($)).toMatch(/Waiting for changes to review/)
+  // The limit covers the task: the review stays stopped, and the guard opens no round.
+  expect(await status($)).toMatch(/Stopped at round limit \(3 of 3\)/)
+  await edit($, clock)
+  expect((await $.agent.spawn(spawn('ux', 'after'))).deny).toMatch(/round limit \(3\) is reached/)
   expect(councilPrompts(texts)).toEqual([])
+  // A new review, by the person, starts over with a fresh limit.
+  await $.command.run(council('reset'))
+  expect(await status($)).toMatch(/Waiting for changes to review/)
+  await edit($, clock)
+  expect((await $.agent.spawn(spawn('ux', 'fresh'))).deny).toBeUndefined()
 })
 
 test('the last round at the limit takes a seat Claude makes anyway; then nothing more is said, and the guard says the limit too', async ($, on) => {
@@ -364,7 +376,7 @@ test('the last round at the limit takes a seat Claude makes anyway; then nothing
   expect(b.deny).toBeUndefined()
   await $.turn.complete(done(b.agentId!, 'Council score: 9/10', 'r2'))
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
-  expect(await status($)).toMatch(/Stopped at round limit \(1 of 1\): lowest 4\.0 below target 9\.0/)
+  expect(await status($)).toMatch(/Stopped at round limit \(1 of 1\): round 1 did not pass \(security 4\.0 below target 9\.0\)/)
   // Complete and below the target at the limit: the guard's word is the limit's, never "convene a fresh round".
   expect((await $.agent.spawn(spawn('ux', 't3'))).deny).toMatch(/^The Council round limit \(1\) is reached: make no more changes/)
 })
@@ -404,7 +416,9 @@ test('below the limit, a round files changed after asks for a fresh round, which
   await edit($, clock)
   expect(await status($)).toMatch(/Round 1 of 10 · files changed: waiting for a fresh round/)
   const block = (await $.classic.Stop({ stop_hook_active: false })).block
-  expect(block).toMatch(/Files changed after Council round 1 started, so its scores \(security 9\.5\) are out of date/)
+  expect(block).toMatch(/Files changed after Council round 1 started \(or Claude declined one of its findings\), so its scores \(security 9\.5\) are out of date/)
+  // Between rounds every finding from every report is fixed in one pass, not one at a time.
+  expect(block).not.toMatch(/fix ALL/)
   expect(block).not.toMatch(/round 1 is incomplete/)
   const fresh = await $.agent.spawn(spawn('ux', 't3'))
   expect(fresh.deny).toBeUndefined()
