@@ -1,17 +1,26 @@
 /* The Council scorecard as an SVG: one block per lens, its name and verdict on a line and its latest
  * score below as a bar on a 0-10 scale, earlier rounds as hollow rings (older ones fainter), and the
- * target as a dashed rule. Status colors (at target, below) always ride with a text label, never
+ * fallback target as a dashed rule where a report listed no findings. Status colors always ride with a text label, never
  * alone. Narrow by design (380px, 13px text) so it stays legible in a docked pane or on a phone.
  * Pure: no engine calls. */
 import type { CouncilCycle } from '../types'
-import { REPLACED, counts, fixedLenses, formatScore, lensKey } from './logic'
+import { REPLACED, counts, fixedLenses, formatScore, lensKey, openOf } from './logic'
 
 export type LensRow = {
   lens: string
   /** Scores from earlier rounds this cycle, oldest first. */
   history: number[]
-  latest: { state: 'scored' | 'running' | 'failed' | 'stopped' | 'absent'; score: number | null }
+  /** open: the blockers and majors its report left open; null when it listed no findings. */
+  latest: { state: 'scored' | 'running' | 'failed' | 'stopped' | 'absent'; score: number | null; open: number | null }
 }
+
+/** Whether a lens's latest report passes: no open blocker or major, or with no findings list, the target. */
+export const rowPasses = (row: LensRow, target: number): boolean =>
+  row.latest.score !== null && (row.latest.open !== null ? row.latest.open === 0 : row.latest.score >= target)
+
+/** A lens's verdict in a few words, with its mark. */
+export const rowVerdict = (row: LensRow, target: number): string =>
+  row.latest.open !== null ? (row.latest.open === 0 ? '✓ none open' : `✗ ${row.latest.open} open`) : rowPasses(row, target) ? '✓ at target' : `✗ below ${formatScore(target)}`
 
 /** Each lens of the cycle (round 1's first, in order), with its latest-round seat and its history. */
 export function lensRows(cycle: CouncilCycle): LensRow[] {
@@ -29,7 +38,7 @@ export function lensRows(cycle: CouncilCycle): LensRow[] {
     const stopped = latest?.seats.some(s => lensKey(s.lens) === key && s.state === 'abandoned' && s.score === null && s.note !== REPLACED)
     const state = seat ? (seat.score !== null ? 'scored' : seat.state === 'running' ? 'running' : 'failed') : stopped ? 'stopped' : 'absent'
 
-    return { lens, history, latest: { state, score: seat?.score ?? null } }
+    return { lens, history, latest: { state, score: seat?.score ?? null, open: seat && seat.score !== null ? openOf(seat) : null } }
   })
 }
 
@@ -158,14 +167,21 @@ export function scorecardSvg(rows: readonly LensRow[], target: number): string {
   }
   rows.forEach((_, i) => parts.push(`<rect class="track" x="${PAD}" y="${barY(i)}" width="${PLOT}" height="${BAR}" rx="2"/>`))
 
-  // The target rule over the tracks and under the bars: a bar at the target ends exactly on it.
-  const tx = x(target), anchor = tx > W - 50 ? 'end' : tx < 50 ? 'start' : 'middle'
-  parts.push(besideBars(tx, 'target'))
-  parts.push(`<line class="target" x1="${tx}" x2="${tx}" y1="${TOP - 6}" y2="${TOP - 1}"/>`)
-  parts.push(`<text class="ink2 small" x="${tx}" y="${TOP - 10}" text-anchor="${anchor}">target ${formatScore(target)}</text>`)
-  // A key for the rings, only when there are any, kept clear of the target's label (about 70px wide).
+  // The target rule over the tracks and under the bars: a bar at the target ends exactly on it. Drawn only
+  // where a scored report listed no findings, the one kind the target judges; findings decide the rest.
+  const showsTarget = rows.some(row => row.latest.score !== null && row.latest.open === null)
+  const tx = x(target), anchor = tx > W - 70 ? 'end' : tx < 70 ? 'start' : 'middle'
+  if (showsTarget) {
+    // Beside only the rows it judges: a row with a findings list is judged by its findings.
+    rows.forEach((row, i) => {
+      if (row.latest.score !== null && row.latest.open === null) parts.push(`<line class="target" x1="${tx}" x2="${tx}" y1="${barY(i) - 4}" y2="${barY(i) + BAR + 4}"/>`)
+    })
+    parts.push(`<line class="target" x1="${tx}" x2="${tx}" y1="${TOP - 6}" y2="${TOP - 1}"/>`)
+    parts.push(`<text class="ink2 small" x="${tx}" y="${TOP - 10}" text-anchor="${anchor}">fallback target ${formatScore(target)}</text>`)
+  }
+  // A key for the rings, only when there are any, kept clear of the target's label (about 110px wide).
   if (rows.some(row => row.history.length)) {
-    const labelLeft = anchor === 'end' ? tx - 70 : anchor === 'middle' ? tx - 35 : tx
+    const labelLeft = !showsTarget ? W : anchor === 'end' ? tx - 110 : anchor === 'middle' ? tx - 55 : tx
     const kx = labelLeft > PAD + 120 ? PAD : W - PAD - 100
     parts.push(`<circle class="hist" cx="${kx + 4}" cy="${TOP - 14}" r="4"/>`)
     parts.push(`<text class="ink2 small" x="${kx + 13}" y="${TOP - 10}">earlier rounds</text>`)
@@ -173,10 +189,10 @@ export function scorecardSvg(rows: readonly LensRow[], target: number): string {
 
   rows.forEach((row, i) => {
     const { state, score } = row.latest
-    const isAt = score !== null && score >= target
-    const verdict = state === 'scored' ? `${formatScore(score!)}, ${isAt ? 'at' : 'below'} target ${formatScore(target)}` : stateWord(state)
+    const isAt = rowPasses(row, target)
+    const verdict = state === 'scored' ? `${formatScore(score!)}, ${rowVerdict(row, target).slice(2)}` : stateWord(state)
     const was = row.history.length ? ` (earlier rounds: ${row.history.map(formatScore).join(' → ')})` : ''
-    const value = state === 'scored' ? `${formatScore(score!)} · ${isAt ? '✓ at target' : '✗ below'}` : stateWord(state)
+    const value = state === 'scored' ? `${formatScore(score!)} · ${rowVerdict(row, target)}` : stateWord(state)
     parts.push(`<g><title>${esc(`${row.lens}: ${verdict}${was}`)}</title>`)
     parts.push(`<rect x="0" y="${top(i)}" width="${W}" height="${ROW}" fill="transparent"/>`)
     parts.push(`<text class="ink" x="${PAD}" y="${top(i) + 16}" clip-path="url(#names)">${esc(clipWidth(row.lens, nameWidth))}</text>`)
@@ -200,13 +216,13 @@ export function scorecardSvg(rows: readonly LensRow[], target: number): string {
 /** The chart's words, for a reader that cannot see it: the verdict first, then each lens with its own. */
 export function scorecardAlt(rows: readonly LensRow[], target: number): string {
   const scored = rows.map(row => row.latest.score).filter((s): s is number => s !== null)
-  const atTarget = scored.filter(s => s >= target).length, pending = rows.length - scored.length
+  const atTarget = rows.filter(row => rowPasses(row, target)).length, pending = rows.length - scored.length
   const summary = scored.length
-    ? `${atTarget} of ${rows.length} at target ${formatScore(target)}, lowest ${pending ? 'so far ' : ''}${formatScore(Math.min(...scored))}${pending ? `, ${pending} not yet scored` : ''}`
+    ? `${atTarget} of ${rows.length} passing, lowest ${pending ? 'so far ' : ''}${formatScore(Math.min(...scored))}${pending ? `, ${pending} not yet scored` : ''}`
     : `target ${formatScore(target)}`
   const each = rows.map(row => {
     const { score, state } = row.latest
-    const now = score !== null ? `${formatScore(score)}, ${score >= target ? 'at' : 'below'} target` : state === 'running' ? 'reviewing' : stateWord(state)
+    const now = score !== null ? `${formatScore(score)}, ${rowVerdict(row, target).slice(2)}` : state === 'running' ? 'reviewing' : stateWord(state)
     return `${row.lens}: ${now}${row.history.length ? ` (earlier ${row.history.map(formatScore).join(', ')})` : ''}`
   })
 
