@@ -97,7 +97,7 @@ test('the gate holds Claude to the lowest score, then lets it finish', async ($,
   expect(below.block).toMatch(/round 1 of 10 did not pass \(correctness 7\.0, below target 9\.0\)/)
 
   // Round 2 may not add a lens, and may not re-roll before a fix.
-  expect((await $.agent.spawn(spawn('performance', 't3'))).deny).toMatch(/did not pass and nothing changed/)
+  expect((await $.agent.spawn(spawn('performance', 't3'))).deny).toMatch(/did not pass, and Council has seen no change since round 1 started \(outside git, only edits made with Edit, Write, NotebookEdit or MultiEdit count\)/)
   await clock.advance(10)
   await $.tool.call({ tool: 'Edit', file_path: '/src/x.ts', old_string: 'x', new_string: 'y' })
   await clock.advance(10)

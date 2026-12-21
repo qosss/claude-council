@@ -416,7 +416,7 @@ test('below the limit, a round files changed after asks for a fresh round, which
   await edit($, clock)
   expect(await status($)).toMatch(/Round 1 of 10 · files changed: waiting for a fresh round/)
   const block = (await $.classic.Stop({ stop_hook_active: false })).block
-  expect(block).toMatch(/Files changed after Council round 1 started \(or Claude declined one of its findings\), so its scores \(security 9\.5\) are out of date/)
+  expect(block).toMatch(/Files changed after Council round 1 started, so its scores \(security 9\.5\) are out of date/)
   // Between rounds every finding from every report is fixed in one pass, not one at a time.
   expect(block).not.toMatch(/fix ALL/)
   expect(block).not.toMatch(/round 1 is incomplete/)
