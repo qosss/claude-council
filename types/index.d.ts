@@ -19,11 +19,13 @@ export type CouncilDefaults = {
 /** How bad a finding is: blocker and major keep a round from passing; minor and nit do not. */
 export type CouncilSeverity = 'blocker' | 'major' | 'minor' | 'nit'
 
-/** One line of a reviewer's findings list. */
-export type CouncilFinding = { severity: CouncilSeverity; text: string }
+/** One line of a reviewer's findings list. `declined`: Claude declined it, so it no longer holds its round back. */
+export type CouncilFinding = { severity: CouncilSeverity; text: string; declined?: true }
 
-/** A finding Claude chose not to fix, and why: later reviewers are told not to raise it again. */
-export type CouncilDecline = { finding: string; reason: string; at: number }
+/** A finding Claude chose not to fix, and why: later reviewers are told not to raise it again. `severity`: the
+ *  most severe finding it settled when Claude declined it, so a later report's graver finding that only
+ *  contains its words is never settled by it. */
+export type CouncilDecline = { finding: string; reason: string; at: number; severity?: CouncilSeverity }
 
 /** One reviewer: the Agent call that seated it, its lens, and its score once it reported. */
 export type CouncilSeat = {
@@ -46,9 +48,25 @@ export type CouncilSeat = {
 
 export type CouncilRound = {
   number: number
-  /** When its first seat was dispatched: a change after this makes the round out of date. */
+  /** When its first seat was dispatched: a change after this makes the round out of date (in git, only while
+   *  the files differ from what it reviewed). */
   startedAt: number
   seats: CouncilSeat[]
+  /** In git: the fingerprint of the working copy this round reviewed. A working copy back to it (an edit
+   *  undone) is no change. Absent or null outside git. */
+  print?: string | null
+  /** In git: a commit of the working copy as this round opened (`git stash create`, or HEAD), so a later
+   *  round can show what changed since. */
+  at?: string | null
+  /** In git: each changed path as this round opened, up to 500 paths: its content's blob id, "deleted", or a
+   *  status where it counts by name. Null past 500 paths, after a reload, or outside git. */
+  files?: Record<string, string> | null
+  /** In git: whether the recorded files' contents were written to git's object store as this round opened, so
+   *  `git diff <old> <new>` between two rounds works. */
+  kept?: boolean
+  /** In git: fingerprints taken in quietly while this round was the latest (what its reviewers' runs left
+   *  behind, while they ran or as they finished), the newest 20: a working copy back at any of them, or at `print`, is code the round reviewed. */
+  absorbed?: string[]
 }
 
 /** One review: the rounds that review what a task changed. A task's further requests continue it while it
@@ -57,6 +75,9 @@ export type CouncilCycle = {
   since: number
   /** When files last changed in this review (0: nothing changed). */
   changedAt: number
+  /** In git: when the write tools last changed a file the look cannot see (ignored, outside the repository,
+   *  in a nested repository): a change after a round started makes it out of date, whatever the fingerprint. */
+  blindAt?: number
   rounds: CouncilRound[]
   /** The person accepted this review's scores. */
   isAccepted: boolean
@@ -70,6 +91,8 @@ export type CouncilCycle = {
   base: string | null
   /** A fingerprint of the working copy's change from `base`, so files changed by any means count. */
   snapshot: string | null
+  /** In git: the fingerprint as the review began. Before round 1, a working copy back at it is no change. */
+  startPrint?: string | null
   /** When `snapshot` was taken: a difference found later counts only if Claude acted since. */
   snapshotAt: number
   /** Untracked files there when the review began, with their content hash, up to 500: not part of its change

@@ -1,19 +1,19 @@
 /* Council for Claude Code, after PandaCode's Council (github.com/aicodeking/pandacode):
- * independent read-only reviewers score the work out of 10, and Claude may not end its turn
- * until every reviewer of a current round reaches the target (the lowest score, not the average),
- * the round limit is reached, or the person accepts the scores. */
+ * independent read-only reviewers list findings by severity and score the work out of 10, and Claude
+ * may not end its turn until a current round has no open blocker or major, the review stops improving,
+ * the round limit is reached, or the person accepts the scores. No round reviews identical code twice. */
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { CouncilConfig, CouncilCycle, CouncilRound, CouncilSeat, CouncilStats } from '../types'
 import {
-  LENS_WARN_ROUNDS, LIMIT_TEXT, MAX_DECLINED, OFF, REPLACED, REVIEWERS, REVIEWER_PROMPT, REVIEWER_TYPE, ROUNDS, TARGETS, WRITE_TOOLS, LENS_CHARS,
-  atLimit, counts, emptyCycle, emptyStats, firstAndFinal, fixedLenses, formatScore, isComplete, isInside, isLive, isOutstanding, isScratchPath, isStale,
+  LENS_WARN_ROUNDS, LIMIT_TEXT, MAX_ROUND_FILES, OFF, REPLACED, REVIEWERS, REVIEWER_PROMPT, REVIEWER_TYPE, ROUNDS, TARGETS, WRITE_TOOLS, LENS_CHARS,
+  atLimit, counts, declineFinding, emptyCycle, hasChanges, isBlob, reviewedAs, emptyStats, firstAndFinal, fixedLenses, formatScore, isComplete, isInside, isLive, isOutstanding, isScratchPath, isStale,
   leadRules, lensKey, openCount, openOf, plural, lowest, parseScore, place, readDefaults, reviewerBrief, roundPasses, seat as seatIn, seatPasses,
   seatVerdict, settle, stateText, status, validReviewers, validRounds, validTarget, verdict, mayChangeFiles, onlyScoresFail, openFindings, isPlateau, roundResult,
 } from './logic'
 import { graphemes, lensRows, rowPasses, rowVerdict, scorecardAlt, scorecardSvg, stateWord, type LensRow } from './chart'
-import type { CouncilState, ReviewGit } from './logic'
+import type { CouncilState, NamedFinding, ReviewGit, RoundGit } from './logic'
 
 const PANE = 'council'
 /** Prompt origins that are no request of their own: a background task's notice and a plugin's prompt (this
@@ -220,6 +220,9 @@ const tiredText = (t: { lens: string; rounds: number }): string =>
  *  then the gate speaks at the turn's end instead. A reload mid-turn starts it over, which at worst
  *  asks the gate once more at that turn's end, where the same refusal then reads as asking. */
 let stopRan = false
+/** This plugin's version, read from its manifest at session.start (which a reload runs again): shown in the
+ *  pane's top right. Empty when it cannot be read. */
+let version = ''
 /** Writes of the saved defaults, one after another, so two changes at once both reach the store. */
 let storeQueue: Promise<void> = Promise.resolve()
 /** The session's folder: writes inside it always count as changes. Set at session.start, which a reload runs again. */
@@ -257,6 +260,20 @@ const MAX_HASHED = 2000
 /** A look at the working copy: its fingerprint, and each path's content hash (or status, where it counts
  *  by name). */
 type Look = { print: string; hashes: Map<string, string> }
+
+/** The latest look taken in as the review's fingerprint, measured from `base`: a round that opens on that
+ *  fingerprint records each path's content from it, with no second look. A reload forgets it, and the round
+ *  then records no paths (its brief falls back to what Claude says it changed). */
+let lastLook: { base: string; look: Look } | null = null
+
+/** Each changed path's content hash, as a round records it: untracked files there, unchanged, since the
+ *  review began are left out (they are no part of it). Null past MAX_ROUND_FILES paths. */
+function filesOf(look: Look, preexisting: CouncilCycle['preexisting']): Record<string, string> | null {
+  const before = new Map(preexisting.map(p => [p.path, p.hash]))
+  const files = [...look.hashes].filter(([path, hash]) => before.get(path) !== hash)
+  return files.length > MAX_ROUND_FILES ? null : Object.fromEntries(files)
+}
+
 
 /** Says once per session, in the debug log, that git change detection could not look; edits made with
  *  the write tools still count. */
@@ -320,6 +337,7 @@ async function reviewGit($: $, fromHead = false): Promise<(ReviewGit & { isChang
   if (!base) return null
   const untracked = await git($, ['ls-files', '-o', '--exclude-standard', '-z'], { cwd: root })
   const look = untracked === null ? null : await fingerprint($, root, base, untracked)
+  if (look) lastLook = { base, look }
   const preexisting = fromHead ? [] : (untracked ?? '').split('\0').filter(Boolean).slice(0, 500).map(path => ({ path, hash: look?.hashes.get(path) ?? '' }))
 
   return { root, base, snapshot: look?.print ?? null, preexisting, isChanged: (look?.hashes.size ?? 0) > 0 }
@@ -334,6 +352,10 @@ async function freshReview($: $, now: number): Promise<CouncilCycle> {
 /** Tools of Claude's that can change files and are running now: a look while one runs does not take the
  *  working copy as settled, since the tool may still be writing. */
 let claudeRunning = 0
+/** A reviewer's report came in (or it ended without one) since the last settled look: what that look finds that
+ *  Claude did not do is the run's leftovers, taken in as reviewed. Anything else Claude did not do (the person's
+ *  own edit) is never taken in as reviewed. */
+let reviewerEnded = false
 /** The look under way, which concurrent callers (reviewers seated together) share. */
 let looking: Promise<void> | null = null
 
@@ -355,7 +377,7 @@ async function look($: $): Promise<void> {
     const found = await reviewGit($)
     if (!found) return
     const at = await $.clock.now()
-    await update($, cycleAtom, c => (c.base ? c : { ...c, root: found.root, base: found.base, snapshot: found.snapshot, preexisting: found.preexisting, snapshotAt: at }))
+    await update($, cycleAtom, c => (c.base ? c : { ...c, root: found.root, base: found.base, snapshot: found.snapshot, startPrint: found.snapshot, preexisting: found.preexisting, snapshotAt: at }))
     return
   }
   const { root, base } = cycle
@@ -375,10 +397,86 @@ async function look($: $): Promise<void> {
     if (c.snapshot === seen.print) return { ...c, preexisting, snapshotAt: Math.max(c.snapshotAt, now) }
     changed = c.snapshot !== null && actedAt >= c.snapshotAt
     // The fingerprint is taken again as each round opens, so a difference found now came after the latest round started.
-    const after = (c.rounds.at(-1)?.startedAt ?? 0) + 1
-    return { ...c, preexisting, snapshot: seen.print, snapshotAt: now, changedAt: changed ? Math.max(now, after, c.changedAt) : c.changedAt }
+    const latest = c.rounds.at(-1), after = (latest?.startedAt ?? 0) + 1
+    // Taken in quietly (what a reviewer's run left behind), it joins the fingerprints the latest round reviewed:
+    // undoing an edit later, or removing the leftover, still finds that round's code. Its record of files stays
+    // as it was, so a quiet change (the person's own edit) is still listed to the next round, which no reviewer saw.
+    const isReviewers = Boolean(latest?.seats.some(isLive)) || reviewerEnded
+    const rounds = !changed && isReviewers && latest && reviewedAs(latest, c.snapshot)
+      ? [...c.rounds.slice(0, -1), { ...latest, absorbed: [...(latest.absorbed ?? []), seen.print].slice(-20) }]
+      : c.rounds
+    return { ...c, rounds, preexisting, snapshot: seen.print, snapshotAt: now, changedAt: changed ? Math.max(now, after, c.changedAt) : c.changedAt }
   })
+  if (!busy) {
+    lastLook = { base, look: seen }
+    reviewerEnded = false
+  }
   if (changed) await refresh($)
+}
+
+/** What a round opening now on `cycle` reviews: the fingerprint it was last looked at, and each changed path's
+ *  content from that look (none when the look is not that fingerprint's, as after a reload). Its commit comes
+ *  after, from keepRound. Taken inside the update that opens the round, so reviewers seated together all
+ *  find the same record, whichever opens it. */
+function roundRecord(cycle: CouncilCycle): RoundGit {
+  const look = cycle.base && lastLook && lastLook.base === cycle.base && lastLook.look.print === cycle.snapshot ? lastLook.look : null
+  return { print: cycle.snapshot, at: null, files: look ? filesOf(look, cycle.preexisting) : null }
+}
+
+/** Keeps what a round that just opened reviews, so the next round can show what changed since: a commit of
+ *  the working copy (`git stash create`, or HEAD), and each recorded file's content written to git's object
+ *  store (untracked files included), so `git diff <old> <new>` works between the two rounds' contents. */
+async function keepRound($: $, since: number, number: number): Promise<Kept | undefined> {
+  const cycle = await read($, cycleAtom), round = cycle.rounds.find(r => r.number === number)
+  if (cycle.since !== since || !cycle.root || !round || round.at) return undefined
+  const root = cycle.root
+  const at = (await git($, ['stash', 'create'], { cwd: root }))?.trim() || (await git($, ['rev-parse', 'HEAD'], { cwd: root }))?.trim() || null
+  const blobs = Object.entries(round.files ?? {}).filter(([, value]) => isBlob(value)).map(([path]) => path)
+  const out = blobs.length ? await git($, ['hash-object', '-w', '--stdin-paths'], { cwd: root, stdin: blobs.join('\n') }) : null
+  // What was written is what the next round diffs against: a file that changed since the look is kept as it is now.
+  const written = out?.split('\n').filter(Boolean) ?? []
+  // Kept only when every content was written: a brief names `git diff <old> <new>` only between kept rounds.
+  const isKept = blobs.length === 0 || written.length === blobs.length
+  const kept = isKept && blobs.length ? Object.fromEntries(blobs.map((path, i) => [path, written[i]!])) : {}
+  const patch: Kept = { at, kept: isKept, ...(round.files ? { files: { ...round.files, ...kept } } : {}) }
+  await update($, cycleAtom, c => (c.since !== since ? c : withKept(c, number, patch)))
+
+  return patch
+}
+
+/** What keepRound adds to a round. */
+type Kept = Pick<CouncilRound, 'at' | 'kept' | 'files'>
+/** The cycle with what keepRound kept for round `number`, where the round has none yet. Reviewers seated in the
+ *  round apply it to their own view: every read of one hook's dispatch sees one moment, so another seat's
+ *  write would not reach the brief it writes. */
+const withKept = (c: CouncilCycle, number: number, patch: Kept): CouncilCycle =>
+  ({ ...c, rounds: c.rounds.map(r => (r.number === number && !r.at ? { ...r, ...patch } : r)) })
+
+/** The keepRound under way for each round (`since:number`), set as the round opens: reviewers seated in it
+ *  wait for it before they start, so the commands their briefs name work from their first step. */
+const keeping = new Map<string, Set<Promise<Kept | undefined>>>()
+
+/** The spawn guard's word in git while a tool of Claude's that can change files still runs: a look then takes
+ *  nothing in, so a change Claude made since the last look may not be seen yet. Said in place of "nothing
+ *  changed", or of a new round that would record an old fingerprint; never in place of another refusal. */
+const UNSETTLED = 'A tool of yours that can change files is still running, so Council cannot see your latest changes yet: convene the reviewers once it ends.'
+
+/** Whether a path is Claude's own notes (its memory, plans or todos under a `.claude` folder) outside the
+ *  repository under review: such a write is no change to the work. Skills, agents, commands and CLAUDE.md are. */
+const isClaudeOwn = (path: string, root: string | null): boolean =>
+  /\/\.claude\/(?:plans|todos)\/|\/\.claude\/projects\/[^/]+\/memory\//.test(`/${path.replace(/\\/g, '/').toLowerCase()}`)
+  && !(root && isInside(path.replace(/\\/g, '/'), root.replace(/\\/g, '/')))
+
+/** Whether Council's git look can see a file the write tools wrote: inside the repository, tracked or
+ *  untracked but not ignored, and not inside a nested repository or submodule. One it cannot see counts as a
+ *  change by time alone, as outside git. */
+async function gitSees($: $, root: string, path: string): Promise<boolean> {
+  const norm = path.replace(/\\/g, '/'), top = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!isInside(norm, top)) return false
+  const rel = norm.slice(top.length + 1)
+  if (!rel) return false
+  const out = await git($, ['ls-files', '-c', '-o', '--exclude-standard', '-z', '--', rel], { cwd: root })
+  return out !== null && out.split('\0').some(listed => listed.toLowerCase() === rel.toLowerCase())
 }
 
 /** The finish gate: the refusal Claude must act on before it ends its turn, or null. The same refusal
@@ -500,7 +598,7 @@ async function setConfig($: $, patch: Partial<CouncilConfig>, isOneOff = false):
       const found = await reviewGit($, true)
       if (found) {
         await update($, cycleAtom, c => ({
-          ...c, root: found.root, base: found.base, snapshot: found.snapshot, snapshotAt: now, preexisting: [],
+          ...c, root: found.root, base: found.base, snapshot: found.snapshot, startPrint: null, snapshotAt: now, preexisting: [],
           changedAt: found.isChanged ? Math.max(now, c.changedAt) : c.changedAt,
         }))
       }
@@ -578,16 +676,10 @@ async function resetReview($: $): Promise<string> {
   return 'Council started a new review: it reviews what Claude changes from here, with a fresh round limit.'
 }
 
-/** The review taken past a plateau: plateaus count again from its latest round, and a finding Claude
- *  declined while it stood answers that round now, as a fix would, so a fresh round may sit. */
+/** The review taken past a plateau: plateaus count again from its latest round. It changes no file, so a
+ *  fresh round still needs a real change first: Council never reviews the same code twice. */
 function resumed(c: CouncilCycle): CouncilCycle {
-  const latest = c.rounds.at(-1)
-  const declinedSince = latest ? c.declined.some(d => d.at >= latest.startedAt) : false
-  return {
-    ...c,
-    resumedAfter: latest?.number ?? c.resumedAfter,
-    changedAt: declinedSince && latest ? Math.max(c.changedAt, latest.startedAt + 1) : c.changedAt,
-  }
+  return { ...c, resumedAfter: c.rounds.at(-1)?.number ?? c.resumedAfter }
 }
 
 /** The plateau a toast last told of (review and round), so it is told once. */
@@ -669,6 +761,7 @@ async function settleSeats($: $, match: (seat: CouncilSeat) => boolean, text: st
     return next
   })
   if (!changed.length) return
+  reviewerEnded = true
   const config = await getConfig($)
   const now = await read($, cycleAtom)
   const key = `${now.since}:${now.rounds.at(-1)?.number ?? 0}`
@@ -704,6 +797,12 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     sessionCwd = e.cwd
+    try {
+      const manifest = JSON.parse(String(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))) as { version?: unknown }
+      version = typeof manifest.version === 'string' ? manifest.version : ''
+    } catch {
+      version = ''
+    }
     await $.command.register({
       name: 'council',
       description: 'Council: reviewers list findings and score the work until no blocker or major is open',
@@ -722,7 +821,7 @@ export const register: Register = on => {
     try {
       await $.tool.register({
         name: 'decline',
-        description: 'Council: record a reviewer finding you will not fix, and why (out of scope, not worth its cost, or a decision for the user). Later Council reviewers are told not to raise it again unless it gets worse. List every finding you decline in your final message.',
+        description: 'Council: record a reviewer finding you will not fix, and why (out of scope, not worth its cost, or a decision for the user). Give the finding in the reviewer\'s own words. It settles that finding in the latest round: a declined blocker or major no longer holds the round back, and once none is open (and every report with no findings list reaches the target) the round passes with no fresh round, unless files changed after it started. Later Council reviewers are told not to raise it again unless it gets worse. List every finding you decline in your final message.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -847,21 +946,77 @@ export const register: Register = on => {
     // One line of text: line breaks would break the band, the pane's rows and the table.
     const lens = Array.from(e.description.replace(/\s+/g, ' ').trim()).slice(0, LENS_CHARS).join(''), now = await $.clock.now()
     const seat: CouncilSeat = { id: e.tool_use_id, agentId: null, lens, score: null, findings: null, tokens: null, costUsd: null, state: 'running', note: null, createdAt: now }
-    let denied: string | null = null, overtaken: string[] = [], brief = '', isNewRound = false, isReplacement = false
+    // A look while a tool of Claude's runs takes nothing in: a change it made since the last look is unseen.
+    const unsettled = claudeRunning > 0 && (await read($, leadAtom)) >= (await read($, cycleAtom)).snapshotAt
+    let denied: string | null = null, overtaken: string[] = [], isNewRound = false, isReplacement = false, opened = 0, since = 0, sits = 0
+    // The mark that this seat's new round is being kept. An update may run its function more than once: each
+    // run first takes back what an earlier run marked, so only the run that lands leaves a mark.
+    let mine: { key: string; promise: Promise<Kept | undefined>; done: (kept?: Kept) => void } | undefined
+    const unmark = (kept?: Kept): void => {
+      if (!mine) return
+      mine.done(kept)
+      const marks = keeping.get(mine.key)
+      marks?.delete(mine.promise)
+      if (marks && !marks.size) keeping.delete(mine.key)
+      mine = undefined
+    }
+    let keptNow: Kept | undefined
+    // Whatever happens, a mark this seat left is taken back, so no reviewer seated with it waits forever.
+    try {
     await update($, cycleAtom, c => {
+      unmark()
       const placement = place(config, c, lens)
       denied = 'deny' in placement ? placement.deny : null
-      if ('deny' in placement) return c
-      brief = reviewerBrief(c, lens, placement.round)
+      // In git, while a change may be unseen, "nothing changed" is not known, and a new round would record a
+      // fingerprint older than the work: Claude convenes once its tool ends. Every other refusal stands.
+      if ('deny' in placement) {
+        if (unsettled && c.base && placement.kind === 'unchanged') denied = UNSETTLED
+        return c
+      }
+      if (unsettled && c.base && placement.isNew) {
+        denied = UNSETTLED
+        return c
+      }
       isNewRound = placement.isNew
       isReplacement = placement.replaces !== null
-      // A round starts no earlier than the last change it reviews, so it is never out of date as it opens.
-      const after = seatIn(c, placement, { ...seat, createdAt: Math.max(seat.createdAt, c.changedAt) })
+      // A new round records the working copy it reviews (in git), so the next one reviews only what changed.
+      const after = seatIn(c, placement, { ...seat, createdAt: Math.max(seat.createdAt, c.changedAt) }, placement.isNew ? roundRecord(c) : undefined)
+      // (A round starts no earlier than the last change it reviews, so it is never out of date as it opens.)
       overtaken = abandonedAgents(c, after)
+      opened = placement.isNew ? placement.round : 0
+      since = c.since
+      sits = placement.round
+      // Marked as being kept before any other seat can look, so reviewers seated with it wait for it.
+      if (placement.isNew) {
+        let done = (_?: Kept): void => undefined
+        const promise = new Promise<Kept | undefined>(resolve => { done = resolve })
+        mine = { key: `${c.since}:${placement.round}`, promise, done }
+        keeping.set(mine.key, (keeping.get(mine.key) ?? new Set()).add(promise))
+      }
 
       return after
     })
-    if (denied !== null) return { deny: denied }
+    if (denied !== null) {
+      unmark()
+      return { deny: denied }
+    }
+    // A new round's commit and file contents are kept before any of its reviewers starts, so the commands in
+    // briefs work from their first step; each brief is written after, from what was kept.
+    const keyOf = `${since}:${sits}`
+    if (opened) {
+      keptNow = await keepRound($, since, opened).catch(() => undefined)
+      unmark(keptNow)
+    } else {
+      // Until no mark is left (a few times at most): an opener's re-run may have replaced the mark first waited on.
+      for (let marks = keeping.get(keyOf), tries = 0; marks?.size && !keptNow && tries < 5; marks = keeping.get(keyOf), tries++) {
+        keptNow = (await Promise.all([...marks])).find(Boolean)
+      }
+    }
+    } finally {
+      unmark(keptNow)
+    }
+    const view = await read($, cycleAtom)
+    const brief = reviewerBrief(keptNow && view.since === since ? withKept(view, sits, keptNow) : view, lens, sits)
     // A new round opened over reviewers still running: their scores no longer count.
     stopReviewers($, overtaken)
     await refresh($)
@@ -913,6 +1068,9 @@ export const register: Register = on => {
       return (await $.agent.list().catch(() => [])).some(a => a.id === e.agentId && a.type === REVIEWER_TYPE)
     }
     const byClaude = (mayChangeFiles(tool) || launches) && !(await isReviewer())
+    // While reviewers run, what they left so far is taken in before Claude's tool starts: only what changes while
+    // Claude's own tool runs is put down to Claude.
+    if (byClaude && (await getConfig($)).isOn && (await read($, cycleAtom)).rounds.some(r => r.seats.some(isLive))) await noteChanges($)
     if (byClaude) claudeRunning++
     let ran: Awaited<ReturnType<typeof next>>
     try {
@@ -928,9 +1086,12 @@ export const register: Register = on => {
       // A throwaway file (the scratchpad, a temp folder) changes no work under review, unless it is in the session's folder.
       const input = e as unknown as { file_path?: unknown; notebook_path?: unknown }
       const path = String(input.file_path ?? input.notebook_path ?? '')
-      if (!path || (sessionCwd && isInside(path, sessionCwd)) || !isScratchPath(path)) {
-        const now = await $.clock.now()
-        await update($, cycleAtom, c => ({ ...c, changedAt: now }))
+      if (!path || (sessionCwd && isInside(path, sessionCwd)) || (!isScratchPath(path) && !isClaudeOwn(path, (await read($, cycleAtom)).root))) {
+        const now = await $.clock.now(), cycle = await read($, cycleAtom)
+        // In git, a look compares content, so a write that left a file as it was is no change. A file the look
+        // cannot see (ignored, outside the repository, in a nested repository) counts by time, as outside git.
+        const isBlind = Boolean(cycle.base && cycle.root) && !(path && (await gitSees($, cycle.root!, path)))
+        await update($, cycleAtom, c => ({ ...c, changedAt: now, ...(isBlind ? { blindAt: now } : {}) }))
         await refresh($)
       }
     }
@@ -964,27 +1125,49 @@ export const register: Register = on => {
     if (e.agentId !== undefined) return { deny: 'Only the main conversation can decline a Council finding.' }
     if (!finding || !reason) return { deny: 'Give the finding and your reason, one line each.' }
     if (!(await getConfig($)).isOn) return { result: 'Council is off: nothing to decline.' }
+    // Files changed since the last look are taken in first, so what the result says of the round is current.
+    await noteChanges($)
     const now = await $.clock.now(), config = await getConfig($)
-    // A decline answers a finding of a round that failed as a fix would: that round is out of date, and a
-    // fresh one may sit. Anywhere else (a round passed or still running, a plateau, the limit) it is noted only.
-    let reopens = false
+    // A decline settles what it names in the latest round: it no longer holds that round back. It changes no
+    // file, so it never opens a round: the same code is never reviewed twice.
+    let marked: NamedFinding[] = [], ambiguous: NamedFinding[] = [], already: NamedFinding[] = [], passedBefore = false
     await update($, cycleAtom, c => {
-      const latest = c.rounds.at(-1)
-      reopens = Boolean(latest && !latest.seats.some(isLive) && isComplete(c, config, latest) && !isStale(c, latest) && !roundPasses(config, latest)
-        && !atLimit(c, config) && !isPlateau(config, c))
-      return {
-        ...c,
-        changedAt: reopens ? Math.max(now, (latest?.startedAt ?? 0) + 1, c.changedAt) : c.changedAt,
-        declined: [...c.declined.filter(d => d.finding !== finding), { finding, reason, at: now }].slice(-MAX_DECLINED),
-      }
+      const was = c.rounds.at(-1)
+      passedBefore = Boolean(was && isComplete(c, config, was) && roundPasses(config, was))
+      const declined = declineFinding(c, finding, reason, now)
+      marked = declined.marked
+      ambiguous = declined.ambiguous
+      already = declined.already
+      return declined.cycle
     })
     await refresh($)
-
-    return {
-      result: reopens
-        ? `Declined: "${finding}". Convene the fresh round: its reviewers are told not to raise this again unless it gets worse. List it in your final message.`
-        : `Declined: "${finding}". Noted for later reviewers; it opens no round now. List it in your final message.`,
+    const cycle = await read($, cycleAtom), latest = cycle.rounds.at(-1)
+    const said = `Declined: "${finding}". Later reviewers are told not to raise it again unless it gets worse; list it in your final message.`
+    if (!latest) return { result: said }
+    const named = (list: NamedFinding[], max = 8): string =>
+      `${list.slice(0, max).map(f => `"${f.text}" (${f.lens}, ${f.severity})`).join(' · ')}${list.length > max ? ` · and ${list.length - max} more` : ''}`
+    const isLiveRound = latest.seats.some(isLive)
+    if (!marked.length) {
+      if (ambiguous.length) return { result: `Not declined: "${finding}" matches several findings of round ${latest.number}, so it settles none and is not recorded. Decline each one you mean in the reviewer's own words, or with its severity tag: ${named(ambiguous)}` }
+      if (already.length) return { result: `Already declined: "${finding}" was settled in round ${latest.number} by an earlier decline: ${named(already)}. Nothing new is recorded.` }
+      const open = openFindings(latest).map(f => ({ lens: f.lens, severity: f.severity, text: f.text }))
+      const cap = cycle.declined.find(d => d.finding === finding || d.at === now)?.severity ?? 'major'
+      const later = isLiveRound ? ` A report of round ${latest.number} still to come that raises it in these same words, as a ${cap} or less, comes in declined.` : ''
+      return { result: `${said} It matches no finding of round ${latest.number} so far, so nothing there changed.${later}${open.length ? ` To settle one of its open findings, decline it in the reviewer's words: ${named(open)}` : ''}` }
     }
+    const settled = `${said} Settled in round ${latest.number}: ${named(marked)}.`
+    if (isLiveRound) return { result: `${settled} Its other reviewers are still running.` }
+    const isCurrent = !isStale(cycle, latest), complete = isComplete(cycle, config, latest)
+    if (isCurrent && complete && passedBefore) return { result: `${settled} The round had passed already; this opens no round.` }
+    if (isCurrent && complete && roundPasses(config, latest)) return { result: `${settled} Round ${latest.number} now passes: no blocker or major open. Make no more changes for Council. Verify, then finish with a table of each lens's first and final score.` }
+    // What the gate will ask next, in its order: the limit and a plateau before anything a round could do.
+    const next = atLimit(cycle, config) ? LIMIT_TEXT
+      : isPlateau(config, cycle) ? 'The review stopped improving: make no more changes for Council, end your turn and tell the user what is still open.'
+        : !isCurrent ? `Files changed since round ${latest.number}, so a fresh round reviews them.`
+          : !complete ? 'The round is still incomplete: seat its missing reviewers.'
+            : onlyScoresFail(config, latest) ? 'What still holds it back is a report with no findings list below the target, which cannot be declined: improve the work and convene a fresh round, or end your turn and ask the user to accept the scores or lower the target.'
+              : 'Fix what is still open, or decline what you will not fix; a fresh round needs a real change to the files.'
+    return { result: `${settled}${isCurrent && complete ? ` Round ${latest.number} still does not pass (${roundResult(config, latest)}).` : ''} ${next}` }
   })
 
   // The finish gate: Claude may not end its turn while Council refuses. The same refusal brings it
@@ -1038,7 +1221,7 @@ export const register: Register = on => {
           const step = nextStep(await getConfig($), await read($, cycleAtom))
           return { ...step, text: `Keep going. ${step.text}` }
         })
-        return say('Council goes on past the plateau: Claude convenes the next round.')
+        return say('Council goes on past the plateau: Claude convenes the next round once the files have changed.')
       }
       case 'reset':
       case 'new-review':
@@ -1084,7 +1267,7 @@ export const register: Register = on => {
     const config = await getConfig($)
     const cycle = await read($, cycleAtom), s = status(config, cycle)
     const { Box, Button, Text } = $.ui.resolve(e)
-    if (!config.isOn || (s.state === 'waiting' && !cycle.changedAt)) {
+    if (!config.isOn || (s.state === 'waiting' && !hasChanges(cycle))) {
       return (
         <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
           <Text bold dimColor>Council</Text>
@@ -1189,9 +1372,18 @@ export const register: Register = on => {
       </Box>
     )
 
+    // The top row: the state on the left, the version on the right.
+    const header = (title: string, color?: 'success' | 'warning') => (
+      <Box flexDirection="row" justifyContent="space-between" columnGap={1}>
+        <Text bold color={color}>{title}</Text>
+        {version ? <Box flexShrink={0}><Text dimColor>{`v${version}`}</Text></Box> : null}
+      </Box>
+    )
+
     if (!config.isOn) {
       return (
         <Box flexDirection="column" rowGap={1}>
+          {header('Off')}
           <Text dimColor>Independent reviewers list what they find by severity; Claude fixes the blockers and majors until a round passes with none open. Turn Council on and Claude convenes reviewers before it finishes work that changed files.</Text>
           {settings}
         </Box>
@@ -1221,14 +1413,14 @@ export const register: Register = on => {
     // With no round yet, what happens next, by state.
     const noRound = s.state === 'accepted' ? 'Accepted before any round: no reviewers will be convened.'
       : s.state === 'asking' ? null
-        : cycle.changedAt ? 'Files changed: Claude convenes reviewers before it finishes.'
+        : hasChanges(cycle) ? 'Files changed: Claude convenes reviewers before it finishes.'
           : 'No round yet. Claude convenes reviewers before it finishes work that changed files.'
     const roundLines = cycle.rounds.map(r => roundLine(config, r)).filter((line): line is string => line !== null)
 
     return (
       <Box flexDirection="column" rowGap={1}>
         <Box flexDirection="column">
-          <Text bold color={tone}>{stateText(config, cycle)}</Text>
+          {header(stateText(config, cycle), tone)}
           <Text dimColor>{`Passes with no blocker or major open (a report with no findings list: at ${formatScore(config.target)}) · ${roundsUsed(cycle, config)} · ${config.reviewers ? `${config.reviewers} reviewers` : 'Claude picks the reviewers'}`}</Text>
         </Box>
         {isAsking && (
